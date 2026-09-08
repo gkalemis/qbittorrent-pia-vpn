@@ -1,0 +1,96 @@
+services:
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: qbittorrent-vpn
+    restart: unless-stopped
+
+    cap_add:
+      - NET_ADMIN
+
+    devices:
+      - /dev/net/tun:/dev/net/tun
+
+    environment:
+      VPN_SERVICE_PROVIDER: private internet access
+      VPN_TYPE: openvpn
+      OPENVPN_USER: ${PIA_USER:?set in .env}
+      OPENVPN_PASSWORD: ${PIA_PASS:?set in .env}
+      SERVER_REGIONS: ${PIA_REGION:-Netherlands}
+      PORT_FORWARD_ONLY: "true"
+      VPN_PORT_FORWARDING: "on"
+      VPN_PORT_FORWARDING_STATUS_FILE: /gluetun/forwarded_port
+      FIREWALL_INPUT_PORTS: ${QBITTORRENT_WEBUI_PORT:-8081}
+      TZ: ${TZ:-Etc/UTC}
+
+    volumes:
+      - ./gluetun:/gluetun
+
+    ports:
+      - ${QBITTORRENT_WEBUI_BIND_IP:?set in .env}:${QBITTORRENT_WEBUI_PORT:-8081}:${QBITTORRENT_WEBUI_PORT:-8081}
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+    depends_on:
+      gluetun:
+        condition: service_healthy
+
+    network_mode: service:gluetun
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl --fail --silent --show-error --max-time 5 "http://127.0.0.1:$${WEBUI_PORT}/" >/dev/null
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+      WEBUI_PORT: ${QBITTORRENT_WEBUI_PORT:-8081}
+      TORRENTING_PORT: ${QBITTORRENT_INITIAL_PEER_PORT:-6881}
+
+    volumes:
+      - ${QBITTORRENT_CONFIG_PATH:?set in .env}:/config
+      - ${QBITTORRENT_DATA_PATH:?set in .env}:/downloads
+
+  port-forward:
+    image: curlimages/curl:latest
+    container_name: qbittorrent-port-forward
+    restart: unless-stopped
+
+    depends_on:
+      qbittorrent:
+        condition: service_healthy
+
+    network_mode: service:gluetun
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          test -n "$$(find /tmp/port-forward-healthy -mmin -2 -print -quit
+          2>/dev/null)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+    environment:
+      QBITTORRENT_USER: ${QBITTORRENT_USER:?set in .env}
+      QBITTORRENT_PASS: ${QBITTORRENT_PASS:?set in .env}
+      QBITTORRENT_WEBUI_PORT: ${QBITTORRENT_WEBUI_PORT:-8081}
+      TZ: ${TZ:-Etc/UTC}
+
+    volumes:
+      - ./gluetun:/gluetun:ro
+      - ./sync-qbittorrent-port.sh:/sync-qbittorrent-port.sh:ro
+
+    entrypoint: /bin/sh
+    command: /sync-qbittorrent-port.sh
